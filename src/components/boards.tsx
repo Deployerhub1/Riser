@@ -1,12 +1,270 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { statedExactSum, type TableDef, WAYS } from "@/data/tables";
+import {
+  bjPayout,
+  canDouble,
+  dealBaccarat,
+  dealHeadsUp,
+  dealHiLo,
+  dealTwoSeat,
+  dealerPlay,
+  draw,
+  drawKeno,
+  dropPlinko,
+  freshDeck,
+  handTotal,
+  mineMult,
+  placeMines,
+  rollDice,
+  settleHoldemCards,
+  spinSlots,
+  spinWheel,
+  type Card,
+  type Show,
+  type Suit,
+} from "@/lib/play";
 import { cn } from "@/lib/utils";
 
 const REDS = new Set([1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36]);
 
+type Phase = "idle" | "dealing" | "live" | "settled";
+
+type BjLive = {
+  deck: Card[];
+  hands: Card[][];
+  active: number;
+  dealer: Card[];
+  doubled: boolean;
+  splitAces: boolean;
+};
+
 export function Board({ table }: { table: TableDef }) {
-  const [intent, setIntent] = useState("No side marked.");
-  const [stake, setStake] = useState(table.min.replace(",", ""));
+  const [mark, setMark] = useState<string | null>(table.id === "slots" || table.id === "mines" || table.id === "blackjack" || table.id === "two-seat" || table.id === "holdem" || table.id === "heads-up" ? "ready" : null);
+  const [picks, setPicks] = useState<number[]>([]);
+  const [stake, setStake] = useState(table.min.replaceAll(",", ""));
+  const [phase, setPhase] = useState<Phase>("idle");
+  const [show, setShow] = useState<Show | null>(null);
+  const [tick, setTick] = useState(0);
+  const [open, setOpen] = useState<number[]>([]);
+  const [mines, setMines] = useState<number[]>([]);
+  const [bj, setBj] = useState<BjLive | null>(null);
+  const [hole, setHole] = useState<Card[] | null>(null);
+  const [flop, setFlop] = useState<Card[] | null>(null);
+  const [note, setNote] = useState("");
+
+  useEffect(() => {
+    if (phase !== "dealing") return;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const spin = window.setInterval(() => setTick((n) => n + 1), reduce ? 1000 : 90);
+    const done = window.setTimeout(() => finish(), reduce ? 0 : 1100);
+    return () => {
+      window.clearInterval(spin);
+      window.clearTimeout(done);
+    };
+    // finish closes over the current mark and stake on purpose
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase]);
+
+  function amount() {
+    const value = Number(stake);
+    const min = Number(table.min.replaceAll(",", ""));
+    const max = Number(table.max.replaceAll(",", ""));
+    if (!Number.isFinite(value) || value < min || value > max) return null;
+    return value;
+  }
+
+  function begin() {
+    if (phase === "dealing" || phase === "live") return;
+    if (table.id === "keno" && picks.length === 0) {
+      setNote("Mark 1 to 10 numbers.");
+      return;
+    }
+    if (!mark) {
+      setNote("Mark a side first.");
+      return;
+    }
+    if (amount() == null) {
+      setNote(`Stake must be ${table.min} to ${table.max} RISER.`);
+      return;
+    }
+    setNote("");
+    setShow(null);
+    setOpen([]);
+    setPhase("dealing");
+  }
+
+  function finish() {
+    const stake = amount();
+    if (stake == null || !mark) {
+      setPhase("idle");
+      return;
+    }
+    if (table.id === "dice") settle(rollDice(mark, stake));
+    else if (table.id === "roulette") settle(spinWheel(mark, stake));
+    else if (table.id === "slots") settle(spinSlots(stake));
+    else if (table.id === "plinko") settle(dropPlinko(mark, stake));
+    else if (table.id === "keno") settle(drawKeno(picks, stake));
+    else if (table.id === "baccarat") settle(dealBaccarat(mark, stake));
+    else if (table.id === "hilo") settle(dealHiLo(mark, stake));
+    else if (table.id === "heads-up") settle(dealHeadsUp(stake));
+    else if (table.id === "two-seat") settle(dealTwoSeat(stake));
+    else if (table.id === "mines") {
+      setMines(placeMines());
+      setOpen([]);
+      setPhase("live");
+    } else if (table.id === "blackjack") {
+      const deck = freshDeck();
+      const hands = [[draw(deck), draw(deck)]];
+      const dealer = [draw(deck), draw(deck)];
+      const you = handTotal(hands[0]).total;
+      const house = handTotal(dealer).total;
+      if (you === 21 || house === 21) settle(bjPayout(stake, hands[0], dealer, false));
+      else {
+        setBj({ deck, hands, active: 0, dealer, doubled: false, splitAces: false });
+        setPhase("live");
+      }
+    } else if (table.id === "holdem") {
+      const deck = freshDeck();
+      setHole([draw(deck), draw(deck)]);
+      setFlop([draw(deck), draw(deck), draw(deck)]);
+      setBj({ deck, hands: [], active: 0, dealer: [draw(deck), draw(deck)], doubled: false, splitAces: false });
+      setPhase("live");
+    }
+  }
+
+  function settle(next: Show) {
+    setShow(next);
+    setPhase("settled");
+    setBj(null);
+  }
+
+  function cashMines() {
+    const stake = amount() ?? 0;
+    const safe = open.length;
+    if (!safe) {
+      setNote("Turn a tile, or the round is still open.");
+      return;
+    }
+    const mult = mineMult(safe);
+    settle({
+      stake,
+      result: `${safe} safe`,
+      payout: Math.round(stake * mult * 100) / 100,
+      tone: "gain",
+      mines,
+    });
+  }
+
+  function revealMine(index: number) {
+    if (phase !== "live" || table.id !== "mines" || open.includes(index)) return;
+    if (mines.includes(index)) {
+      settle({
+        stake: amount() ?? 0,
+        result: "Mine",
+        payout: 0,
+        tone: "loss",
+        mines,
+      });
+      setOpen([...open, index]);
+      return;
+    }
+    setOpen([...open, index]);
+  }
+
+  function hit() {
+    if (!bj || table.id !== "blackjack") return;
+    const deck = [...bj.deck];
+    const hands = bj.hands.map((hand) => [...hand]);
+    hands[bj.active].push(draw(deck));
+    const bust = handTotal(hands[bj.active]).total > 21;
+    const next = { ...bj, deck, hands, doubled: false };
+    if (bust) standFrom(next);
+    else setBj(next);
+  }
+
+  function stand() {
+    if (!bj) return;
+    standFrom(bj);
+  }
+
+  function standFrom(live: BjLive) {
+    const stake = amount() ?? 0;
+    if (live.active < live.hands.length - 1) {
+      setBj({ ...live, active: live.active + 1 });
+      return;
+    }
+    const dealer = dealerPlay([...live.deck], [...live.dealer]);
+    if (live.hands.length === 1) settle(bjPayout(stake, live.hands[0], dealer, live.doubled));
+    else {
+      const a = bjPayout(stake, live.hands[0], dealer, false);
+      const b = bjPayout(stake, live.hands[1], dealer, false);
+      const payout = Math.round((a.payout + b.payout) * 100) / 100;
+      settle({
+        stake,
+        result: `Hand A ${handTotal(live.hands[0]).total} · hand B ${handTotal(live.hands[1]).total} · dealer ${handTotal(dealer).total}`,
+        payout,
+        tone: payout === 0 ? "loss" : payout === stake * 2 ? "push" : "gain",
+        cards: live.hands[0],
+        other: live.hands[1],
+        dealer,
+      });
+    }
+  }
+
+  function doubleDown() {
+    if (!bj) return;
+    const deck = [...bj.deck];
+    const hands = bj.hands.map((hand) => [...hand]);
+    hands[bj.active].push(draw(deck));
+    standFrom({ ...bj, deck, hands, doubled: true });
+  }
+
+  function split() {
+    if (!bj) return;
+    const deck = [...bj.deck];
+    const [first, second] = bj.hands[0];
+    const aces = first.rank === "A";
+    const hands = [
+      [first, draw(deck)],
+      [second, draw(deck)],
+    ];
+    if (aces) {
+      const dealer = dealerPlay(deck, [...bj.dealer]);
+      const stake = amount() ?? 0;
+      const a = bjPayout(stake, hands[0], dealer, false);
+      const b = bjPayout(stake, hands[1], dealer, false);
+      const payout = Math.round((a.payout + b.payout) * 100) / 100;
+      settle({
+        stake,
+        result: `Aces split · ${handTotal(hands[0]).total} and ${handTotal(hands[1]).total} · dealer ${handTotal(dealer).total}`,
+        payout,
+        tone: payout === 0 ? "loss" : payout === stake * 2 ? "push" : "gain",
+        cards: hands[0],
+        other: hands[1],
+        dealer,
+      });
+      return;
+    }
+    setBj({ ...bj, deck, hands, active: 0 });
+  }
+
+  function foldHoldem() {
+    const stake = amount() ?? 0;
+    settle({ stake, result: "Folded", payout: 0, tone: "loss", cards: hole ?? [], board: flop ?? [] });
+  }
+
+  function callHoldem() {
+    const stake = amount() ?? 0;
+    if (!bj || !hole || !flop) return;
+    const deck = [...bj.deck];
+    const board = [...flop, draw(deck), draw(deck)];
+    settle(settleHoldemCards(stake, hole, board, bj.dealer));
+  }
+
+  const dealing = phase === "dealing";
+  const dice = show?.dice ?? (dealing && table.id === "dice" ? (([1 + (tick % 6), 1 + ((tick * 3) % 6)] as [number, number])) : ([1, 1] as [number, number]));
+  const reels = show?.reels ?? (dealing ? (["7", "BAR", "GEM"] as [string, string, string]) : undefined);
+  const status = phase === "dealing" ? "Dealing" : phase === "live" ? "In play" : phase === "settled" ? "Settled" : "Idle";
 
   return (
     <div className="game-layout">
@@ -15,30 +273,35 @@ export function Board({ table }: { table: TableDef }) {
           <div className="felt-top">
             <h2 className="felt-name">{table.name}</h2>
             <span className="status">
-              <span className="dot" />
-              Idle
+              <span className={cn("dot", phase !== "idle" && phase !== "settled" && "is-live", phase === "settled" && "is-settled")} />
+              {status}
             </span>
           </div>
           <div className="stage">
-            {table.id === "roulette" && <Wheel />}
+            {table.id === "roulette" && <Wheel pocket={show?.pocket} spinning={dealing} />}
             {table.id === "dice" && (
               <div className="flex gap-3">
-                <Die face={1} />
-                <Die face={1} />
+                <Die face={dice[0]} />
+                <Die face={dice[1]} />
               </div>
             )}
-            {table.id === "slots" && <Machine />}
-            {table.id === "plinko" && <PlinkoBoard />}
-            {(table.id === "blackjack" || table.id === "two-seat" || table.id === "holdem" || table.id === "heads-up") && (
-              <CardRow id={table.id} />
+            {table.id === "slots" && <Machine reels={reels ?? ["—", "—", "—"]} spinning={dealing} tick={tick} />}
+            {table.id === "plinko" && <PlinkoBoard bucket={show?.bucket} spinning={dealing} />}
+            {table.id === "keno" && <KenoGrid picks={picks} draw={show?.draw} onToggle={toggleKeno} locked={phase === "dealing" || phase === "live"} />}
+            {table.id === "mines" && (
+              <MineGrid mines={phase === "settled" || show?.tone === "loss" ? mines : []} open={open} live={phase === "live"} onReveal={revealMine} />
             )}
-            {table.id === "baccarat" && <CardRow id="baccarat" />}
-            {table.id === "hilo" && <CardRow id="hilo" />}
-            {table.id === "mines" && <MineGrid />}
-            {table.id === "keno" && <KenoHint />}
+            {table.id === "blackjack" && (
+              <CardRow cards={show?.cards ?? bj?.hands[bj.active] ?? []} dealer={show?.dealer ?? (bj ? [bj.dealer[0]] : [])} other={show?.other} />
+            )}
+            {table.id === "two-seat" && <CardRow cards={show?.cards ?? []} dealer={show?.dealer} other={show?.other} />}
+            {table.id === "baccarat" && <CardRow cards={show?.cards ?? []} dealer={show?.dealer} labels={["Player", "Banker"]} />}
+            {table.id === "hilo" && <CardRow cards={show?.cards ?? (dealing ? [] : [])} />}
+            {table.id === "holdem" && <CardRow cards={show?.cards ?? hole ?? []} dealer={show?.dealer} board={show?.board ?? flop ?? []} labels={["You", "Dealer"]} />}
+            {table.id === "heads-up" && <CardRow cards={show?.cards ?? []} other={show?.other} board={show?.board} labels={["Host", "Seat"]} />}
             <div className="text-center">
-              <div className="stage-num">—</div>
-              <div className="stage-label">No result</div>
+              <div className={cn("stage-num", show && `is-${show.tone}`)}>{show ? show.result : phase === "live" ? "Open" : "—"}</div>
+              <div className="stage-label">{show ? (show.tone === "gain" ? "Win" : show.tone === "loss" ? "Loss" : "Push") : phase === "dealing" ? "Dealing" : "No result"}</div>
             </div>
           </div>
         </article>
@@ -47,27 +310,52 @@ export function Board({ table }: { table: TableDef }) {
           <div className="grid gap-3">
             <label className="grid gap-1">
               <span className="label">Stake · RISER · {table.min} to {table.max}</span>
-              <input className="field" inputMode="decimal" value={stake} onChange={(e) => setStake(e.target.value)} aria-label="Stake in RISER" />
+              <input className="field" inputMode="decimal" value={stake} onChange={(e) => setStake(e.target.value)} aria-label="Stake in RISER" disabled={phase === "dealing" || phase === "live"} />
             </label>
-            {table.id === "roulette" && <Roulette onIntent={setIntent} />}
-            {table.id === "dice" && <Dice onIntent={setIntent} />}
-            {table.id === "slots" && <Paytable />}
-            {table.id === "plinko" && <Risk onIntent={setIntent} />}
-            {table.id === "keno" && <Keno onIntent={setIntent} />}
-            {table.id === "baccarat" && <Sides labels={["Player", "Banker", "Tie"]} onIntent={setIntent} />}
-            {table.id === "hilo" && <Sides labels={["Higher", "Lower"]} onIntent={setIntent} />}
-            {table.id === "mines" && (
-              <p className="text-xs text-muted">25 tiles, 3 mines. A tile is not safe until a callback. None is sent.</p>
+            {table.id === "roulette" && <Choices current={mark} options={[...Array.from({ length: 37 }, (_, n) => `straight ${n}`), "red", "black", "even", "odd", "1st dozen", "2nd dozen", "3rd dozen"]} onPick={setMark} wide />}
+            {table.id === "dice" && (
+              <div className="grid gap-1">
+                <Choices current={mark} options={["under", "over", "seven"]} labels={["Under 7", "Over 7", "Exact 7"]} onPick={setMark} />
+                <Choices current={mark} options={Array.from({ length: 11 }, (_, i) => `sum ${i + 2}`)} labels={Array.from({ length: 11 }, (_, i) => String(i + 2))} onPick={setMark} />
+              </div>
             )}
-            <p className="mono text-xs text-muted">{intent}</p>
-            <div className="flex flex-wrap items-center gap-2">
-              <button type="button" className="pill" disabled>
-                Play
+            {table.id === "slots" && <Paytable />}
+            {table.id === "plinko" && <Choices current={mark} options={["low", "medium", "high"]} onPick={setMark} />}
+            {table.id === "baccarat" && <Choices current={mark} options={["Player", "Banker", "Tie"]} onPick={setMark} />}
+            {table.id === "hilo" && <Choices current={mark} options={["Higher", "Lower"]} onPick={setMark} />}
+            {table.id === "mines" && phase === "live" && (
+              <button type="button" className="pill" onClick={cashMines}>
+                Cash out {mineMult(open.length)}×
               </button>
-              <span className="text-xs text-muted">
-                Stake {stake || "—"} RISER. Result none. Payout none. This table does not settle yet.
-              </span>
-            </div>
+            )}
+            {table.id === "blackjack" && phase === "live" && bj && (
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className="pill" onClick={hit}>Hit</button>
+                <button type="button" className="ghost" onClick={stand}>Stand</button>
+                {canDouble(bj.hands[bj.active]) && bj.hands.length === 1 && (
+                  <button type="button" className="ghost" onClick={doubleDown}>Double</button>
+                )}
+                {bj.hands.length === 1 && bj.hands[0][0]?.rank === bj.hands[0][1]?.rank && (
+                  <button type="button" className="ghost" onClick={split}>Split</button>
+                )}
+              </div>
+            )}
+            {table.id === "holdem" && phase === "live" && (
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className="pill" onClick={callHoldem}>Call 2×</button>
+                <button type="button" className="ghost" onClick={foldHoldem}>Fold</button>
+              </div>
+            )}
+            {table.id === "dice" && mark?.startsWith("sum ") && (
+              <p className="mono text-xs text-muted">{WAYS[Number(mark.slice(4))]} ways · {statedExactSum(Number(mark.slice(4)))?.toFixed(2)}×</p>
+            )}
+            <Receipt stake={stake} show={show} />
+            {note ? <p className="text-xs text-loss">{note}</p> : null}
+            {phase !== "live" && (
+              <button type="button" className="pill" onClick={begin} disabled={phase === "dealing"}>
+                {phase === "dealing" ? "Dealing" : "Play"}
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -78,8 +366,48 @@ export function Board({ table }: { table: TableDef }) {
             <li key={rule}>{rule}</li>
           ))}
         </ul>
-        <p className="mt-4 text-xs text-muted">A gain is lime and a loss is wine only after RISE settles the bet.</p>
+        <p className="mt-4 text-xs text-muted">The result is on this table as soon as the round lands. Lime is a gain. Wine is a loss.</p>
       </aside>
+    </div>
+  );
+
+  function toggleKeno(n: number) {
+    if (phase === "dealing" || phase === "live") return;
+    const next = picks.includes(n) ? picks.filter((x) => x !== n) : picks.length >= 10 ? picks : [...picks, n];
+    setPicks(next);
+    setMark(next.length ? "keno" : null);
+  }
+}
+
+function Receipt({ stake, show }: { stake: string; show: Show | null }) {
+  const tone = show?.tone;
+  return (
+    <p className={cn("mono text-xs", tone === "gain" && "text-lime", tone === "loss" && "text-loss", !tone && "text-muted")}>
+      Stake {stake || "—"} RISER · Result {show?.result ?? "—"} · Payout {show ? `${show.payout} RISER` : "—"}
+    </p>
+  );
+}
+
+function Choices({
+  current,
+  options,
+  labels,
+  onPick,
+  wide,
+}: {
+  current: string | null;
+  options: string[];
+  labels?: string[];
+  onPick: (value: string) => void;
+  wide?: boolean;
+}) {
+  return (
+    <div className={cn("grid gap-1", wide ? "grid-cols-6 sm:grid-cols-10" : "grid-cols-3")}>
+      {options.map((option, index) => (
+        <button key={option} type="button" className={cn("pick", current === option && "is-on")} onClick={() => onPick(option)}>
+          {labels?.[index] ?? (option.startsWith("straight ") ? option.slice(9) : option)}
+        </button>
+      ))}
     </div>
   );
 }
@@ -97,23 +425,26 @@ function Die({ face }: { face: number }) {
   );
 }
 
-function Wheel() {
+function Wheel({ pocket, spinning }: { pocket?: number; spinning: boolean }) {
   const stops = Array.from({ length: 37 }, (_, n) => {
     const color = n === 0 ? "#238052" : REDS.has(n) ? "#9e3f41" : "#141b17";
     return `${color} ${(n / 37) * 360}deg ${((n + 1) / 37) * 360}deg`;
   }).join(", ");
+  const turn = pocket == null ? 0 : 1440 - ((pocket + 0.5) / 37) * 360;
   return (
     <div className="wheel-wrap" aria-hidden="true">
       <div className="pointer" />
-      <div className="wheel" style={{ background: `conic-gradient(${stops})` }} />
+      <div className={cn("wheel", spinning && "is-spin")} style={{ background: `conic-gradient(${stops})`, transform: spinning ? undefined : `rotate(${turn}deg)` }} />
     </div>
   );
 }
 
-function Machine() {
+function Machine({ reels, spinning, tick }: { reels: string[]; spinning: boolean; tick: number }) {
+  const strip = ["7", "BAR", "GEM", "BELL", "CHY", "STAR"];
+  const shown = spinning ? [0, 1, 2].map((i) => strip[(tick + i) % strip.length]) : reels;
   return (
     <div className="machine" aria-hidden="true">
-      {["7", "—", "—"].map((glyph, i) => (
+      {shown.map((glyph, i) => (
         <div key={i} className="reel">
           {glyph}
         </div>
@@ -142,16 +473,11 @@ function Paytable() {
   );
 }
 
-function PlinkoBoard() {
+function PlinkoBoard({ bucket, spinning }: { bucket?: number; spinning: boolean }) {
   const pegs = [];
   for (let row = 0; row < 8; row++) {
     for (let col = 0; col < row + 3; col++) {
-      pegs.push({
-        row,
-        col,
-        left: `calc(50% - ${(row + 2) * 8}px + ${col * 16}px)`,
-        top: 16 + row * 18,
-      });
+      pegs.push({ row, col, left: `calc(50% - ${(row + 2) * 8}px + ${col * 16}px)`, top: 16 + row * 18 });
     }
   }
   return (
@@ -160,186 +486,123 @@ function PlinkoBoard() {
         {pegs.map((peg) => (
           <span key={`${peg.row}-${peg.col}`} className="peg" style={{ left: peg.left, top: peg.top }} />
         ))}
-        <span className="ball" />
+        <span className={cn("ball", spinning && "is-drop")} style={bucket == null ? undefined : { left: 16 + bucket * 30 }} />
       </div>
       <div className="mt-2 grid grid-cols-9 gap-1">
         {Array.from({ length: 9 }, (_, i) => (
-          <div key={i} className="bucket" />
+          <div key={i} className={cn("bucket", bucket === i && "is-on")}>
+            {i}
+          </div>
         ))}
       </div>
     </div>
   );
 }
 
-function Risk({ onIntent }: { onIntent: (s: string) => void }) {
-  const [risk, setRisk] = useState<string | null>(null);
+function KenoGrid({
+  picks,
+  draw,
+  onToggle,
+  locked,
+}: {
+  picks: number[];
+  draw?: number[];
+  onToggle: (n: number) => void;
+  locked: boolean;
+}) {
   return (
-    <div className="grid grid-cols-3 gap-1">
-      {["low", "medium", "high"].map((board) => (
-        <button
-          key={board}
-          type="button"
-          className={cn("pick", risk === board && "is-on")}
-          onClick={() => {
-            setRisk(board);
-            onIntent(`Marked the ${board} board. Ball has not dropped. Not sent.`);
-          }}
-        >
-          {board}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function Roulette({ onIntent }: { onIntent: (s: string) => void }) {
-  const [pick, setPick] = useState<string | null>(null);
-  const choose = (label: string) => {
-    setPick(label);
-    onIntent(`Marked ${label}. Not sent.`);
-  };
-  return (
-    <div>
-      <div className="grid grid-cols-6 gap-1 sm:grid-cols-10">
-        {Array.from({ length: 37 }, (_, n) => (
-          <button key={n} type="button" className={cn("pick", pick === `straight ${n}` && "is-on")} onClick={() => choose(`straight ${n}`)}>
+    <div className="grid w-full max-w-md grid-cols-8 gap-1">
+      {Array.from({ length: 40 }, (_, i) => i + 1).map((n) => {
+        const picked = picks.includes(n);
+        const drawn = draw?.includes(n);
+        return (
+          <button key={n} type="button" className={cn("keno", picked && "is-on", drawn && picked && "is-hit", drawn && !picked && "is-draw")} onClick={() => onToggle(n)} disabled={locked}>
             {n}
           </button>
-        ))}
-      </div>
-      <div className="mt-2 grid grid-cols-2 gap-1 sm:grid-cols-4">
-        {["red", "black", "even", "odd", "1st dozen", "2nd dozen", "3rd dozen"].map((side) => (
-          <button key={side} type="button" className={cn("pick", pick === side && "is-on")} onClick={() => choose(side)}>
-            {side}
+        );
+      })}
+    </div>
+  );
+}
+
+function MineGrid({
+  mines,
+  open,
+  live,
+  onReveal,
+}: {
+  mines: number[];
+  open: number[];
+  live: boolean;
+  onReveal: (index: number) => void;
+}) {
+  return (
+    <div className="grid w-full max-w-xs grid-cols-5 gap-1">
+      {Array.from({ length: 25 }, (_, i) => {
+        const revealed = open.includes(i) || mines.includes(i);
+        const mine = mines.includes(i);
+        return (
+          <button key={i} type="button" className={cn("mine", revealed && !mine && "is-safe", mine && "is-hit")} onClick={() => onReveal(i)} disabled={!live || open.includes(i)}>
+            {mine ? "•" : revealed ? "✓" : ""}
           </button>
-        ))}
-      </div>
+        );
+      })}
     </div>
   );
 }
 
-function Dice({ onIntent }: { onIntent: (s: string) => void }) {
-  const [pick, setPick] = useState<string | null>(null);
+function CardRow({
+  cards,
+  dealer,
+  other,
+  board,
+  labels,
+}: {
+  cards: Card[];
+  dealer?: Card[];
+  other?: Card[];
+  board?: Card[];
+  labels?: [string, string];
+}) {
   return (
-    <div className="grid gap-1">
-      <div className="grid grid-cols-3 gap-1">
-        <button type="button" className={cn("pick", pick === "under" && "is-on")} onClick={() => { setPick("under"); onIntent("Marked under 7. Stated pay 2.30×. Not sent."); }}>
-          Under 7
-        </button>
-        <button type="button" className={cn("pick", pick === "over" && "is-on")} onClick={() => { setPick("over"); onIntent("Marked over 7. Stated pay 2.30×. Not sent."); }}>
-          Over 7
-        </button>
-        <button type="button" className={cn("pick", pick === "seven" && "is-on")} onClick={() => { setPick("seven"); onIntent("Marked exact 7. Stated pay 5.76×. Not sent."); }}>
-          Exact 7
-        </button>
-      </div>
-      <div className="grid grid-cols-6 gap-1">
-        {Array.from({ length: 11 }, (_, i) => i + 2).map((sum) => (
-          <button
-            key={sum}
-            type="button"
-            className={cn("pick", pick === `sum ${sum}` && "is-on")}
-            onClick={() => {
-              setPick(`sum ${sum}`);
-              const pay = statedExactSum(sum);
-              onIntent(`Marked sum ${sum}. ${WAYS[sum]} ways. Stated pay ${pay?.toFixed(2)}×. Not sent.`);
-            }}
-          >
-            {sum}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function Keno({ onIntent }: { onIntent: (s: string) => void }) {
-  const [picks, setPicks] = useState<number[]>([]);
-  return (
-    <div className="grid grid-cols-8 gap-1">
-      {Array.from({ length: 40 }, (_, i) => i + 1).map((n) => (
-        <button
-          key={n}
-          type="button"
-          className={cn("keno", picks.includes(n) && "is-on pick")}
-          onClick={() => {
-            const next = picks.includes(n) ? picks.filter((x) => x !== n) : picks.length >= 10 ? picks : [...picks, n];
-            setPicks(next);
-            onIntent(next.length ? `Marked ${[...next].sort((a, b) => a - b).join(", ")}. Not sent.` : "No numbers marked.");
-          }}
-        >
-          {n}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function KenoHint() {
-  return <p className="text-xs text-muted">Pick 1 to 10. The draw is not run here.</p>;
-}
-
-function Sides({ labels, onIntent }: { labels: string[]; onIntent: (s: string) => void }) {
-  const [side, setSide] = useState<string | null>(null);
-  return (
-    <div className="grid grid-cols-2 gap-1">
-      {labels.map((label) => (
-        <button
-          key={label}
-          type="button"
-          className={cn("pick", side === label && "is-on")}
-          onClick={() => {
-            setSide(label);
-            onIntent(`Marked ${label}. Not sent.`);
-          }}
-        >
-          {label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function MineGrid() {
-  return (
-    <div className="grid w-full max-w-xs grid-cols-5 gap-1" aria-hidden="true">
-      {Array.from({ length: 25 }, (_, i) => (
-        <div key={i} className="mine" />
-      ))}
-    </div>
-  );
-}
-
-function CardRow({ id }: { id: string }) {
-  const cards =
-    id === "baccarat"
-      ? [
-          ["P", "spade"],
-          ["B", "heart"],
-        ]
-      : id === "hilo"
-        ? [["?", "spade"]]
-        : id === "holdem" || id === "heads-up"
-          ? [
-              ["A", "spade"],
-              ["K", "heart"],
-            ]
-          : id === "two-seat"
-            ? [
-                ["?", "spade"],
-                ["?", "diamond"],
-              ]
-            : [
-                ["?", "spade"],
-                ["?", "heart"],
-              ];
-  return (
-    <div className="flex gap-2" aria-hidden="true">
-      {cards.map(([rank, suit], i) => (
-        <div key={i} className={cn("card-face", suit)}>
-          {rank}
+    <div className="grid justify-items-center gap-2">
+      {board && board.length > 0 ? (
+        <div className="flex gap-1">
+          {board.map((card, i) => (
+            <Face key={`b${i}`} card={card} />
+          ))}
         </div>
-      ))}
+      ) : null}
+      <div className="flex flex-wrap justify-center gap-4">
+        <Pile label={labels?.[0] ?? "You"} cards={cards} />
+        {other ? <Pile label="Seat" cards={other} /> : null}
+        {dealer ? <Pile label={labels?.[1] ?? "Dealer"} cards={dealer} /> : null}
+      </div>
+    </div>
+  );
+}
+
+function Pile({ label, cards }: { label: string; cards: Card[] }) {
+  if (!cards.length) return null;
+  return (
+    <div>
+      <div className="eyebrow mb-1 text-center">{label}</div>
+      <div className="flex gap-1">
+        {cards.map((card, i) => (
+          <Face key={i} card={card} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Face({ card }: { card: Card }) {
+  const suit = card.suit;
+  const glyph = suit === "heart" ? "♥" : suit === "diamond" ? "♦" : suit === "club" ? "♣" : "♠";
+  return (
+    <div className={cn("card-face", suit as Suit)}>
+      {card.rank}
+      {glyph}
     </div>
   );
 }

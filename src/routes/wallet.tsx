@@ -3,8 +3,11 @@ import { useState } from "react";
 import { Field, Figure, Ghost, Panel, Pill } from "@/components/ui";
 import { ZERO } from "@/lib/chain";
 import { useFloor } from "@/lib/floor-store";
+import { faithBalance, faithFor, formatWhen, useSeatStore, type Term } from "@/lib/seat";
 
 export const Route = createFileRoute("/wallet")({ component: WalletPage });
+
+const TERMS: Term[] = [7, 30, 90];
 
 function WalletPage() {
   const account = useFloor((s) => s.account);
@@ -15,8 +18,25 @@ function WalletPage() {
   const connect = useFloor((s) => s.connect);
   const deposit = useFloor((s) => s.deposit);
   const withdraw = useFloor((s) => s.withdraw);
+  const locks = useSeatStore((s) => s.locks);
+  const spent = useSeatStore((s) => s.spent);
+  const lockStake = useSeatStore((s) => s.lockStake);
+  const beginPilgrimage = useSeatStore((s) => s.beginPilgrimage);
+  const claim = useSeatStore((s) => s.claim);
+  const spendFaith = useSeatStore((s) => s.spendFaith);
   const [amount, setAmount] = useState("1");
+  const [lockAmount, setLockAmount] = useState("1000");
+  const [lockTerm, setLockTerm] = useState<Term>(7);
+  const [pilgrimAmount, setPilgrimAmount] = useState("1000000");
+  const [pilgrimTerm, setPilgrimTerm] = useState<Term>(7);
+  const [faithSpend, setFaithSpend] = useState("1");
+  const [note, setNote] = useState("");
   const tokenSet = Boolean(token && token !== ZERO);
+  const mine = account?.toLowerCase();
+  const faith = faithBalance(locks, spent, account);
+  const stakes = locks.filter((lock) => lock.account === mine && lock.kind === "stake");
+  const pilgrims = locks.filter((lock) => lock.account === mine && lock.kind === "pilgrimage");
+  const weight = stakes.reduce((sum, lock) => sum + lock.weight, 0);
 
   return (
     <div className="grid gap-5">
@@ -24,8 +44,8 @@ function WalletPage() {
         <p className="eyebrow">Your seat</p>
         <h1 className="page-title">Wallet</h1>
         <p className="lede">
-          Vault RISER is what the tables spend. Wallet RISER sits outside the vault. Locks and faith
-          are shown here. Scrolls do not come out of the vault.
+          Vault RISER is what the tables spend. Locks and pilgrimage sit on this seat. Faith is recorded
+          when a pilgrimage starts. Spending it enters the lottery and does not fill the pot.
         </p>
       </div>
 
@@ -40,54 +60,140 @@ function WalletPage() {
         <Panel>
           <div className="grid grid-cols-2 gap-5 sm:grid-cols-4">
             <Figure label="Vault" value={vault ?? "Reading"} hint="RISER" />
-            <Figure
-              label="Wallet"
-              value={tokenSet ? (walletRiser ?? "Reading") : "Not set"}
-              hint={tokenSet ? "RISER" : "Curve token not written"}
-            />
+            <Figure label="Wallet" value={tokenSet ? (walletRiser ?? "Reading") : "Not set"} hint={tokenSet ? "RISER" : "Curve token not written"} />
             <Figure label="Gas" value={eth ?? "Reading"} hint="ETH, not a wager" />
-            <Figure label="Faith" value="Not on contract" hint="Pilgrimage scrolls" />
+            <Figure label="Faith" value={String(faith)} hint="Scrolls from pilgrimage" />
           </div>
           <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end">
             <label className="grid flex-1 gap-1">
               <span className="label">Amount</span>
               <Field inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} aria-label="RISER amount" />
             </label>
-            <Pill disabled={!tokenSet} onClick={() => void deposit(amount)}>
-              Deposit
-            </Pill>
-            <Ghost disabled={!tokenSet} onClick={() => void withdraw(amount)}>
-              Withdraw
-            </Ghost>
+            <Pill disabled={!tokenSet} onClick={() => void deposit(amount)}>Deposit</Pill>
+            <Ghost disabled={!tokenSet} onClick={() => void withdraw(amount)}>Withdraw</Ghost>
           </div>
-          {!tokenSet ? (
-            <p className="mt-3 text-xs text-muted">
-              Deposit and withdraw stay shut until the owner sets the RISER address.
-            </p>
-          ) : null}
+          {!tokenSet ? <p className="mt-3 text-xs text-muted">Deposit and withdraw stay shut until the owner sets the RISER address. Locks and pilgrimage are kept on this seat.</p> : null}
         </Panel>
       )}
 
-      <div className="grid gap-3 sm:grid-cols-3">
-        <Lock term="7 days" weight="1.0" />
-        <Lock term="30 days" weight="1.5" />
-        <Lock term="90 days" weight="2.0" />
-      </div>
-      <p className="lede">
-        One wallet may hold all three locks. The 10% staker share is divided by weight. Early unlock
-        reverts. At maturity the principal returns. There is no APY. Lock calls are not on this house
-        yet, so none can be sent.
-      </p>
+      <Panel>
+        <p className="eyebrow">Stakes</p>
+        <h2 className="mt-1 text-xl font-extrabold">Locks</h2>
+        <p className="mt-2 text-sm text-muted">7, 30, and 90 days weigh 1.0, 1.5, and 2.0. One wallet may hold all three. The 10% staker share is divided by weight. There is no APY.</p>
+        <TermRow current={lockTerm} onPick={setLockTerm} kind="stake" />
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+          <label className="grid flex-1 gap-1">
+            <span className="label">Principal · RISER</span>
+            <Field inputMode="decimal" value={lockAmount} onChange={(e) => setLockAmount(e.target.value)} aria-label="Lock amount" />
+          </label>
+          <Pill
+            onClick={() => {
+              const error = lockStake(account ?? "", Number(lockAmount), lockTerm);
+              setNote(error ?? `Locked ${lockAmount} RISER for ${lockTerm} days at weight ${lockTerm === 7 ? "1.0" : lockTerm === 30 ? "1.5" : "2.0"}.`);
+            }}
+          >
+            Lock
+          </Pill>
+        </div>
+        <p className="mt-3 text-xs text-muted">Your weight on this seat: {weight || "0"}.</p>
+        <LockList rows={stakes} claim={claim} onNote={setNote} />
+      </Panel>
+
+      <Panel>
+        <p className="eyebrow">Faith</p>
+        <h2 className="mt-1 text-xl font-extrabold">Pilgrimage</h2>
+        <p className="mt-2 text-sm text-muted">Minimum 1,000,000 RISER. A 7, 30, or 90 day lock records 20, 60, or 150 faith scrolls per million RISER when it starts. The RISER stays locked until the term ends.</p>
+        <TermRow current={pilgrimTerm} onPick={setPilgrimTerm} kind="pilgrimage" />
+        <p className="mono mt-3 text-xs text-lime">
+          {Number(pilgrimAmount) >= 1_000_000
+            ? `${Number(pilgrimAmount).toLocaleString()} RISER records ${faithFor(Number(pilgrimAmount), pilgrimTerm)} faith.`
+            : "Below the 1,000,000 RISER minimum."}
+        </p>
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+          <label className="grid flex-1 gap-1">
+            <span className="label">Lock · RISER</span>
+            <Field inputMode="decimal" value={pilgrimAmount} onChange={(e) => setPilgrimAmount(e.target.value)} aria-label="Pilgrimage amount" />
+          </label>
+          <Pill
+            onClick={() => {
+              const error = beginPilgrimage(account ?? "", Number(pilgrimAmount), pilgrimTerm);
+              setNote(error ?? `Pilgrimage started. ${faithFor(Number(pilgrimAmount), pilgrimTerm)} faith recorded.`);
+            }}
+          >
+            Begin
+          </Pill>
+        </div>
+        <LockList rows={pilgrims} claim={claim} onNote={setNote} />
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
+          <label className="grid flex-1 gap-1">
+            <span className="label">Spend faith · you hold {faith}</span>
+            <Field inputMode="decimal" value={faithSpend} onChange={(e) => setFaithSpend(e.target.value)} aria-label="Faith to spend" />
+          </label>
+          <Ghost
+            onClick={() => {
+              const error = spendFaith(account ?? "", Number(faithSpend));
+              setNote(error ?? `${faithSpend} faith entered the lottery. The pot did not rise.`);
+            }}
+          >
+            Enter lottery
+          </Ghost>
+        </div>
+      </Panel>
+
+      {note ? <p className="text-sm text-parchment">{note}</p> : null}
     </div>
   );
 }
 
-function Lock({ term, weight }: { term: string; weight: string }) {
+function TermRow({ current, onPick, kind }: { current: Term; onPick: (term: Term) => void; kind: "stake" | "pilgrimage" }) {
+  const hint = kind === "stake" ? { 7: "1.0", 30: "1.5", 90: "2.0" } : { 7: "20 faith", 30: "60 faith", 90: "150 faith" };
   return (
-    <Panel>
-      <div className="eyebrow">{term}</div>
-      <div className="figure-value">{weight}</div>
-      <p className="figure-hint">Weight. Principal not locked.</p>
-    </Panel>
+    <div className="mt-4 grid grid-cols-3 gap-2">
+      {TERMS.map((term) => (
+        <button key={term} type="button" className={current === term ? "pick is-on" : "pick"} onClick={() => onPick(term)}>
+          {term}d · {hint[term]}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function LockList({
+  rows,
+  claim,
+  onNote,
+}: {
+  rows: { id: string; amount: number; days: Term; weight: number; faith: number; unlocks: number; kind: string }[];
+  claim: (id: string) => string | null;
+  onNote: (text: string) => void;
+}) {
+  if (!rows.length) return <p className="mt-4 text-xs text-muted">None open.</p>;
+  return (
+    <ul className="mt-4 grid gap-2">
+      {rows.map((row) => {
+        const open = Date.now() < row.unlocks;
+        return (
+          <li key={row.id} className="seat flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="figure-value text-lg">{row.amount.toLocaleString()} RISER</div>
+              <p className="figure-hint">
+                {row.days} days
+                {row.kind === "stake" ? ` · weight ${row.weight}` : ` · ${row.faith} faith`}
+                {" · "}
+                {open ? `unlocks ${formatWhen(row.unlocks)}` : "mature"}
+              </p>
+            </div>
+            <Ghost
+              onClick={() => {
+                const error = claim(row.id);
+                onNote(error ?? "Principal returned. The term had ended.");
+              }}
+            >
+              {open ? "Claim" : "Return"}
+            </Ghost>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
