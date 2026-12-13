@@ -5,8 +5,8 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-export function shortAddr(value: string | null | undefined) {
-  if (!value) return "—";
-  if (value.length < 12) return value;
-  return `${value.slice(0, 6)}…${value.slice(-4)}`;
+export function shortAddr(addr: string | null | undefined) {
+  if (!addr) return "—";
+  if (addr === "0x0000000000000000000000000000000000000000") return "not set";
+  return `${addr.slice(0, 6)}…${addr.slice(-4)}`;
 }
